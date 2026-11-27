@@ -1,0 +1,7 @@
+# KOUSER FIREWALL - Python Dependencies
+
+# Desktop application interface
+PySide6>=6.8,<7.0
+
+# Network monitoring and system information
+psutil>=6.1,<8.0
