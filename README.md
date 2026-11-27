@@ -1,0 +1,2 @@
+# kouser-firewall
+KOUSER FIREWALL is a free, open-source Windows security application designed to monitor network traffic, manage firewall rules, detect suspicious network activities, and provide AI-assisted threat analysis. Built with Python, PySide6, and SQLite, it aims to deliver real-time network visibility, intelligent protection, threat intelligence, and a professional security dashboard with online and offline capabilities.
