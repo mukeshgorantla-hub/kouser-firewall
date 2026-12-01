@@ -17,10 +17,13 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QLineEdit,
     QComboBox,
+    QMessageBox,
 )
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
 
+from app.database.activity_log import ActivityLogger
 from app.firewall.firewall_status import (
     get_firewall_status,
     summarize_firewall_status,
@@ -134,6 +137,13 @@ class KouserFirewall(QMainWindow):
         self.nav_buttons = []
         self.latest_connections = []
 
+        # Activity log (local SQLite) and event tracking
+        self.logger = ActivityLogger()
+        self.known_apps = set()
+        self.known_listeners = set()
+        self.connections_baseline_done = False
+        self.last_firewall_headline = None
+
         # Initialize monitoring systems
         self.network_monitor = NetworkMonitor()
         self.connection_monitor = ConnectionMonitor()
@@ -154,6 +164,11 @@ class KouserFirewall(QMainWindow):
             self.update_connections
         )
         self.connection_timer.start(2000)
+
+        self.add_log(
+            "INFO", "System",
+            "KOUSER FIREWALL started (monitoring only, no blocking)"
+        )
 
         # Windows Firewall status refreshes every five seconds
         self.firewall_timer = QTimer(self)
@@ -259,6 +274,29 @@ class KouserFirewall(QMainWindow):
                 font-weight: bold;
             }}
 
+            QPushButton#actionButton,
+            QMessageBox QPushButton {{
+                background-color: {COLORS["card_alt"]};
+                color: {COLORS["white"]};
+                border: 1px solid {COLORS["border"]};
+                border-radius: 7px;
+                padding: 7px 16px;
+            }}
+
+            QPushButton#actionButton:hover,
+            QMessageBox QPushButton:hover {{
+                background-color: {COLORS["hover"]};
+                border: 1px solid {COLORS["electric_blue"]};
+            }}
+
+            QMessageBox {{
+                background-color: {COLORS["card"]};
+            }}
+
+            QMessageBox QLabel {{
+                color: {COLORS["white"]};
+            }}
+
             QTableWidget {{
                 background-color: {COLORS["card_alt"]};
                 alternate-background-color: {COLORS["card"]};
@@ -359,7 +397,7 @@ class KouserFirewall(QMainWindow):
 
         footer = QLabel(
             "KOUSER FIREWALL\n"
-            "Version 0.3.0\n"
+            "Version 0.4.0\n"
             "Development Build"
         )
 
@@ -399,9 +437,13 @@ class KouserFirewall(QMainWindow):
         self.stack.addWidget(self.create_connections_page())
 
         for name in self.pages[3:]:
-            self.stack.addWidget(
-                self.create_placeholder_page(name)
-            )
+
+            if name == "Activity Logs":
+                self.stack.addWidget(self.create_logs_page())
+            else:
+                self.stack.addWidget(
+                    self.create_placeholder_page(name)
+                )
 
         layout.addWidget(self.stack, 1)
 
@@ -542,6 +584,7 @@ class KouserFirewall(QMainWindow):
             "Python environment: Ready.",
             "Network monitoring: Active.",
             "Windows Firewall status: Read-only monitoring.",
+            "Activity logging: Active (stored locally on this PC).",
             "Threat detection: Not implemented yet.",
         ]
 
@@ -1029,6 +1072,7 @@ class KouserFirewall(QMainWindow):
                 str(listening_count)
             )
 
+            self.track_connection_events(connections)
             self.refresh_connection_table()
 
         except Exception as error:
@@ -1156,6 +1200,15 @@ class KouserFirewall(QMainWindow):
             status = get_firewall_status()
             headline, description, level = summarize_firewall_status(status)
 
+            # Log only when the status actually changes
+            if headline != self.last_firewall_headline:
+                self.add_log(
+                    "INFO" if level == "ok" else "WARNING",
+                    "Firewall",
+                    f"Windows Firewall status: {headline} - {description}",
+                )
+                self.last_firewall_headline = headline
+
             self.firewall_card.update_value(headline)
             self.firewall_card.update_color(
                 level_colors.get(level, COLORS["warning"])
@@ -1173,6 +1226,285 @@ class KouserFirewall(QMainWindow):
             self.firewall_card.update_description(
                 "Could not read Windows Firewall status"
             )
+
+    # =================================================
+    # ACTIVITY LOGS
+    # =================================================
+
+    def add_log(self, level, category, message):
+        """Save an event and refresh the log table if it is on screen."""
+
+        self.logger.log(level, category, message)
+
+        if (
+            hasattr(self, "stack")
+            and self.pages[self.stack.currentIndex()] == "Activity Logs"
+        ):
+            self.refresh_log_table()
+
+    def track_connection_events(self, connections):
+        """Log applications and listening ports first seen this session.
+
+        The first scan is only a baseline (one summary entry), so the
+        log is not flooded with everything already running at startup.
+        """
+
+        max_events_per_scan = 10
+
+        current_apps = {}
+        current_listeners = set()
+
+        for item in connections:
+
+            name = str(item.get("process_name", "Unknown"))
+            status = str(item.get("status", "")).upper()
+
+            if name in ("Unknown", "Unavailable"):
+                continue
+
+            if status == "ESTABLISHED":
+                current_apps.setdefault(name, item.get("pid", "N/A"))
+
+            elif status == "LISTEN":
+                current_listeners.add((
+                    name,
+                    str(item.get("protocol", "TCP")),
+                    str(item.get("local_port", "")),
+                ))
+
+        new_apps = sorted(set(current_apps) - self.known_apps)
+        new_listeners = sorted(current_listeners - self.known_listeners)
+
+        if not self.connections_baseline_done:
+
+            self.add_log(
+                "INFO", "Connections",
+                f"Baseline scan: {len(current_apps)} applications with "
+                f"active connections and {len(current_listeners)} "
+                f"listening ports detected at startup",
+            )
+            self.connections_baseline_done = True
+
+        else:
+
+            events = []
+
+            for name in new_apps:
+                events.append((
+                    "Connections",
+                    f"First active connection this session: "
+                    f"{name} (PID {current_apps[name]})",
+                ))
+
+            for name, protocol, port in new_listeners:
+                events.append((
+                    "Connections",
+                    f"New listening port: {protocol} {port} "
+                    f"opened by {name}",
+                ))
+
+            for category, message in events[:max_events_per_scan]:
+                self.add_log("INFO", category, message)
+
+            extra = len(events) - max_events_per_scan
+
+            if extra > 0:
+                self.add_log(
+                    "INFO", "Connections",
+                    f"...and {extra} more new connection events",
+                )
+
+        self.known_apps.update(new_apps)
+        self.known_listeners.update(new_listeners)
+
+    def create_logs_page(self):
+
+        page = QWidget()
+
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(15)
+
+        heading = QLabel("ACTIVITY LOGS")
+        heading.setStyleSheet(
+            f"color: {COLORS['electric_blue']};"
+            "font-size: 20px;"
+            "font-weight: bold;"
+        )
+
+        description = QLabel(
+            "Events recorded by KOUSER FIREWALL. "
+            "Logs are stored locally on this PC."
+        )
+        description.setObjectName("muted")
+
+        layout.addWidget(heading)
+        layout.addWidget(description)
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(15, 15, 15, 15)
+        panel_layout.setSpacing(10)
+
+        # FILTER BAR
+
+        filter_layout = QHBoxLayout()
+        filter_layout.setSpacing(10)
+
+        self.log_search = QLineEdit()
+        self.log_search.setPlaceholderText(
+            "Search events..."
+        )
+        self.log_search.setClearButtonEnabled(True)
+
+        self.log_level_filter = QComboBox()
+        self.log_level_filter.addItems([
+            "All Levels",
+            "INFO",
+            "WARNING",
+        ])
+
+        self.clear_logs_button = QPushButton("Clear Logs")
+        self.clear_logs_button.setObjectName("actionButton")
+        self.clear_logs_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+
+        filter_layout.addWidget(self.log_search, 1)
+        filter_layout.addWidget(self.log_level_filter)
+        filter_layout.addWidget(self.clear_logs_button)
+
+        self.log_search.textChanged.connect(self.refresh_log_table)
+        self.log_level_filter.currentIndexChanged.connect(
+            self.refresh_log_table
+        )
+        self.clear_logs_button.clicked.connect(self.clear_logs)
+
+        self.log_count_label = QLabel("Loading events...")
+        self.log_count_label.setObjectName("muted")
+
+        # TABLE
+
+        self.log_table = QTableWidget(0, 4)
+
+        self.log_table.setHorizontalHeaderLabels([
+            "Time",
+            "Level",
+            "Category",
+            "Message",
+        ])
+
+        self.log_table.setMinimumHeight(300)
+        self.log_table.setAlternatingRowColors(True)
+
+        self.log_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.log_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.log_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.log_table.verticalHeader().setVisible(False)
+
+        header = self.log_table.horizontalHeader()
+        header.setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+        header.setStretchLastSection(True)
+
+        location = QLabel(f"Log file: {self.logger.db_path}")
+        location.setObjectName("muted")
+        location.setWordWrap(True)
+
+        panel_layout.addLayout(filter_layout)
+        panel_layout.addWidget(self.log_count_label)
+        panel_layout.addWidget(self.log_table)
+        panel_layout.addWidget(location)
+
+        layout.addWidget(panel, 1)
+
+        return page
+
+    def refresh_log_table(self, *args):
+        """Reload events from the database using the current filters."""
+
+        try:
+            level = self.log_level_filter.currentText()
+
+            if level == "All Levels":
+                level = None
+
+            rows = self.logger.get_logs(
+                limit=500,
+                level=level,
+                search=self.log_search.text().strip(),
+            )
+
+            self.log_table.setUpdatesEnabled(False)
+
+            try:
+                self.log_table.setRowCount(len(rows))
+
+                for row_index, row in enumerate(rows):
+
+                    values = [
+                        row["timestamp"],
+                        row["level"],
+                        row["category"],
+                        row["message"],
+                    ]
+
+                    for column, value in enumerate(values):
+
+                        item = QTableWidgetItem(str(value))
+
+                        if row["level"] == "WARNING":
+                            item.setForeground(
+                                QColor(COLORS["warning"])
+                            )
+
+                        self.log_table.setItem(
+                            row_index, column, item
+                        )
+            finally:
+                self.log_table.setUpdatesEnabled(True)
+
+            self.log_count_label.setText(
+                f"Showing {len(rows)} of {self.logger.count()} "
+                f"recorded events (newest first, up to 500 shown)"
+            )
+
+        except Exception as error:
+
+            print("Activity log display error:", error)
+
+            self.log_count_label.setText(
+                "Unable to display activity logs."
+            )
+
+    def clear_logs(self):
+        """Ask for confirmation, then delete all stored events."""
+
+        answer = QMessageBox.question(
+            self,
+            "Clear Activity Logs",
+            "Delete all recorded events?\nThis cannot be undone.",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if answer == QMessageBox.StandardButton.Yes:
+
+            self.logger.clear()
+            self.add_log(
+                "INFO", "System", "Activity log cleared by user"
+            )
+            self.refresh_log_table()
 
     # =================================================
     # PAGE NAVIGATION
@@ -1193,6 +1525,9 @@ class KouserFirewall(QMainWindow):
             button.style().unpolish(button)
             button.style().polish(button)
 
+        if self.pages[index] == "Activity Logs":
+            self.refresh_log_table()
+
     # =================================================
     # CLEAN SHUTDOWN
     # =================================================
@@ -1202,6 +1537,9 @@ class KouserFirewall(QMainWindow):
         self.network_timer.stop()
         self.connection_timer.stop()
         self.firewall_timer.stop()
+
+        self.logger.log("INFO", "System", "KOUSER FIREWALL stopped")
+        self.logger.close()
 
         event.accept()
 
