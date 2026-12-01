@@ -20,10 +20,12 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QThread, Signal
 from PySide6.QtGui import QColor
 
 from app.database.activity_log import ActivityLogger
+from app.security.threat_detector import ThreatDetector, CHECKS
+from app.firewall.firewall_rules import load_firewall_rules
 from app.firewall.firewall_status import (
     get_firewall_status,
     summarize_firewall_status,
@@ -99,6 +101,20 @@ class StatusCard(QFrame):
 
 
 # =====================================================
+# BACKGROUND LOADER FOR FIREWALL RULES
+# =====================================================
+
+class RulesLoader(QThread):
+    """Reads Windows Firewall rules without freezing the window."""
+
+    loaded = Signal(list, str)
+
+    def run(self):
+        rules, error = load_firewall_rules()
+        self.loaded.emit(rules, error)
+
+
+# =====================================================
 # MAIN APPLICATION
 # =====================================================
 
@@ -143,6 +159,15 @@ class KouserFirewall(QMainWindow):
         self.known_listeners = set()
         self.connections_baseline_done = False
         self.last_firewall_headline = None
+
+        # Firewall rules (read-only list, loaded in the background)
+        self.all_rules = []
+        self.known_rule_ids = None
+        self.rules_thread = None
+
+        # Threat detection (explainable behaviour checks)
+        self.threat_detector = ThreatDetector()
+        self.selected_alert_id = None
 
         # Initialize monitoring systems
         self.network_monitor = NetworkMonitor()
@@ -397,7 +422,7 @@ class KouserFirewall(QMainWindow):
 
         footer = QLabel(
             "KOUSER FIREWALL\n"
-            "Version 0.4.0\n"
+            "Version 0.6.0\n"
             "Development Build"
         )
 
@@ -438,7 +463,11 @@ class KouserFirewall(QMainWindow):
 
         for name in self.pages[3:]:
 
-            if name == "Activity Logs":
+            if name == "Firewall Rules":
+                self.stack.addWidget(self.create_rules_page())
+            elif name == "Threat Detection":
+                self.stack.addWidget(self.create_threat_page())
+            elif name == "Activity Logs":
                 self.stack.addWidget(self.create_logs_page())
             else:
                 self.stack.addWidget(
@@ -585,7 +614,7 @@ class KouserFirewall(QMainWindow):
             "Network monitoring: Active.",
             "Windows Firewall status: Read-only monitoring.",
             "Activity logging: Active (stored locally on this PC).",
-            "Threat detection: Not implemented yet.",
+            "Threat detection: Active (behaviour checks, monitoring only).",
         ]
 
         for message in messages:
@@ -1073,6 +1102,7 @@ class KouserFirewall(QMainWindow):
             )
 
             self.track_connection_events(connections)
+            self.run_threat_checks(connections)
             self.refresh_connection_table()
 
         except Exception as error:
@@ -1507,6 +1537,684 @@ class KouserFirewall(QMainWindow):
             self.refresh_log_table()
 
     # =================================================
+    # FIREWALL RULES (READ-ONLY)
+    # =================================================
+
+    def create_rules_page(self):
+
+        page = QWidget()
+
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(15)
+
+        heading = QLabel("WINDOWS FIREWALL RULES")
+        heading.setStyleSheet(
+            f"color: {COLORS['electric_blue']};"
+            "font-size: 20px;"
+            "font-weight: bold;"
+        )
+
+        description = QLabel(
+            "Read-only view of the rules in Windows Defender Firewall. "
+            "KOUSER FIREWALL does not add, change or delete any rule."
+        )
+        description.setObjectName("muted")
+        description.setWordWrap(True)
+
+        layout.addWidget(heading)
+        layout.addWidget(description)
+
+        # SUMMARY CARDS
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+
+        self.rules_total_card = StatusCard(
+            "TOTAL RULES",
+            "0",
+            "Rules found in Windows Firewall",
+            COLORS["electric_blue"],
+        )
+
+        self.rules_enabled_card = StatusCard(
+            "ENABLED RULES",
+            "0",
+            "Rules currently in effect",
+            COLORS["safe_green"],
+        )
+
+        self.rules_block_card = StatusCard(
+            "BLOCK RULES",
+            "0",
+            "Enabled rules that block traffic",
+            COLORS["warning"],
+        )
+
+        grid.addWidget(self.rules_total_card, 0, 0)
+        grid.addWidget(self.rules_enabled_card, 0, 1)
+        grid.addWidget(self.rules_block_card, 0, 2)
+
+        layout.addLayout(grid)
+
+        # TABLE PANEL
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(15, 15, 15, 15)
+        panel_layout.setSpacing(10)
+
+        # Filter bar
+
+        filter_layout = QHBoxLayout()
+        filter_layout.setSpacing(10)
+
+        self.rules_search = QLineEdit()
+        self.rules_search.setPlaceholderText(
+            "Search rule name, program or port..."
+        )
+        self.rules_search.setClearButtonEnabled(True)
+
+        self.rules_direction_filter = QComboBox()
+        self.rules_direction_filter.addItems([
+            "All Directions", "Inbound", "Outbound",
+        ])
+
+        self.rules_action_filter = QComboBox()
+        self.rules_action_filter.addItems([
+            "All Actions", "Allow", "Block",
+        ])
+
+        self.rules_status_filter = QComboBox()
+        self.rules_status_filter.addItems([
+            "All Statuses", "Enabled", "Disabled",
+        ])
+
+        self.rules_refresh_button = QPushButton("Refresh")
+        self.rules_refresh_button.setObjectName("actionButton")
+        self.rules_refresh_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+
+        filter_layout.addWidget(self.rules_search, 1)
+        filter_layout.addWidget(self.rules_direction_filter)
+        filter_layout.addWidget(self.rules_action_filter)
+        filter_layout.addWidget(self.rules_status_filter)
+        filter_layout.addWidget(self.rules_refresh_button)
+
+        # Typing waits 250 ms before filtering (keeps typing smooth)
+        self.rules_filter_timer = QTimer(self)
+        self.rules_filter_timer.setSingleShot(True)
+        self.rules_filter_timer.setInterval(250)
+        self.rules_filter_timer.timeout.connect(
+            self.refresh_rules_table
+        )
+
+        self.rules_search.textChanged.connect(
+            lambda text: self.rules_filter_timer.start()
+        )
+        self.rules_direction_filter.currentIndexChanged.connect(
+            self.refresh_rules_table
+        )
+        self.rules_action_filter.currentIndexChanged.connect(
+            self.refresh_rules_table
+        )
+        self.rules_status_filter.currentIndexChanged.connect(
+            self.refresh_rules_table
+        )
+        self.rules_refresh_button.clicked.connect(
+            self.load_rules_async
+        )
+
+        self.rules_count_label = QLabel(
+            "Open this page to load the rules..."
+        )
+        self.rules_count_label.setObjectName("muted")
+
+        # Table
+
+        self.rules_table = QTableWidget(0, 9)
+
+        self.rules_table.setHorizontalHeaderLabels([
+            "Rule Name",
+            "Direction",
+            "Action",
+            "Enabled",
+            "Protocol",
+            "Local Port",
+            "Remote Port",
+            "Program",
+            "Profiles",
+        ])
+
+        self.rules_table.setMinimumHeight(300)
+        self.rules_table.setAlternatingRowColors(True)
+        self.rules_table.setTextElideMode(
+            Qt.TextElideMode.ElideMiddle
+        )
+
+        self.rules_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.rules_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.rules_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.rules_table.verticalHeader().setVisible(False)
+
+        # Fixed column widths: much lighter than auto-sizing hundreds of rows
+        header = self.rules_table.horizontalHeader()
+        header.setSectionResizeMode(
+            QHeaderView.ResizeMode.Interactive
+        )
+        header.setStretchLastSection(True)
+
+        for column, width in enumerate(
+            [300, 85, 70, 75, 80, 100, 100, 260]
+        ):
+            self.rules_table.setColumnWidth(column, width)
+
+        note = QLabel(
+            "Rules are read from the Windows registry. Hover over a "
+            "name or program to see it in full. Disabled rules are dimmed."
+        )
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+
+        panel_layout.addLayout(filter_layout)
+        panel_layout.addWidget(self.rules_count_label)
+        panel_layout.addWidget(self.rules_table)
+        panel_layout.addWidget(note)
+
+        layout.addWidget(panel, 1)
+
+        return page
+
+    def load_rules_async(self):
+        """Start reading the rules in the background (read-only)."""
+
+        if self.rules_thread is not None and self.rules_thread.isRunning():
+            return
+
+        self.rules_count_label.setText(
+            "Loading Windows Firewall rules..."
+        )
+
+        self.rules_thread = RulesLoader(self)
+        self.rules_thread.loaded.connect(self.on_rules_loaded)
+        self.rules_thread.start()
+
+    def on_rules_loaded(self, rules, error):
+        """Receive the rules, update cards, log any changes, redraw."""
+
+        if error:
+
+            self.rules_count_label.setText(error)
+            self.add_log("WARNING", "Firewall Rules", error)
+            return
+
+        self.all_rules = rules
+
+        enabled_rules = [r for r in rules if r["enabled"]]
+        block_rules = [
+            r for r in enabled_rules if r["action"] == "Block"
+        ]
+
+        self.rules_total_card.update_value(str(len(rules)))
+        self.rules_enabled_card.update_value(str(len(enabled_rules)))
+        self.rules_block_card.update_value(str(len(block_rules)))
+
+        # Log rule changes since the previous load
+        by_id = {rule["id"]: rule for rule in rules}
+
+        if self.known_rule_ids is None:
+
+            self.add_log(
+                "INFO", "Firewall Rules",
+                f"Loaded {len(rules)} Windows Firewall rules "
+                f"(read-only baseline)",
+            )
+
+        else:
+
+            new_ids = [
+                rule_id for rule_id in by_id
+                if rule_id not in self.known_rule_ids
+            ]
+            removed_count = len(
+                [i for i in self.known_rule_ids if i not in by_id]
+            )
+
+            for rule_id in new_ids[:5]:
+
+                rule = by_id[rule_id]
+
+                inbound_allow = (
+                    rule["enabled"]
+                    and rule["direction"] == "Inbound"
+                    and rule["action"] == "Allow"
+                )
+
+                self.add_log(
+                    "WARNING" if inbound_allow else "INFO",
+                    "Firewall Rules",
+                    f"New Windows Firewall rule: {rule['name']} "
+                    f"({rule['direction']}, {rule['action']}, "
+                    f"{'enabled' if rule['enabled'] else 'disabled'})",
+                )
+
+            if len(new_ids) > 5:
+                self.add_log(
+                    "INFO", "Firewall Rules",
+                    f"...and {len(new_ids) - 5} more new rules",
+                )
+
+            if removed_count:
+                self.add_log(
+                    "INFO", "Firewall Rules",
+                    f"{removed_count} Windows Firewall rule(s) removed",
+                )
+
+        self.known_rule_ids = set(by_id)
+
+        self.refresh_rules_table()
+
+    def refresh_rules_table(self, *args):
+        """Redraw the rules table using the current filters."""
+
+        try:
+            search = self.rules_search.text().strip().lower()
+            direction = self.rules_direction_filter.currentText()
+            action = self.rules_action_filter.currentText()
+            status = self.rules_status_filter.currentText()
+
+            shown = []
+
+            for rule in self.all_rules:
+
+                if direction != "All Directions" and rule["direction"] != direction:
+                    continue
+
+                if action != "All Actions" and rule["action"] != action:
+                    continue
+
+                if status == "Enabled" and not rule["enabled"]:
+                    continue
+
+                if status == "Disabled" and rule["enabled"]:
+                    continue
+
+                if search and search not in rule["search_text"]:
+                    continue
+
+                shown.append(rule)
+
+            self.rules_table.setUpdatesEnabled(False)
+
+            try:
+                self.rules_table.setRowCount(len(shown))
+
+                for row, rule in enumerate(shown):
+
+                    values = [
+                        rule["name"],
+                        rule["direction"],
+                        rule["action"],
+                        "Yes" if rule["enabled"] else "No",
+                        rule["protocol"],
+                        rule["local_ports"],
+                        rule["remote_ports"],
+                        rule["program"],
+                        rule["profiles"],
+                    ]
+
+                    for column, value in enumerate(values):
+
+                        item = QTableWidgetItem(str(value))
+
+                        if column in (0, 7):
+                            item.setToolTip(str(value))
+
+                        if not rule["enabled"]:
+                            item.setForeground(QColor(COLORS["muted"]))
+
+                        elif column == 2 and rule["action"] == "Block":
+                            item.setForeground(QColor(COLORS["warning"]))
+
+                        self.rules_table.setItem(row, column, item)
+            finally:
+                self.rules_table.setUpdatesEnabled(True)
+
+            self.rules_count_label.setText(
+                f"Showing {len(shown)} of {len(self.all_rules)} rules"
+            )
+
+        except Exception as error:
+
+            print("Firewall rules display error:", error)
+
+            self.rules_count_label.setText(
+                "Unable to display firewall rules."
+            )
+
+    # =================================================
+    # THREAT DETECTION (WARNINGS ONLY - NOTHING IS BLOCKED)
+    # =================================================
+
+    def create_threat_page(self):
+
+        page = QWidget()
+
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(15)
+
+        heading = QLabel("THREAT DETECTION")
+        heading.setStyleSheet(
+            f"color: {COLORS['electric_blue']};"
+            "font-size: 20px;"
+            "font-weight: bold;"
+        )
+
+        description = QLabel(
+            "Explainable behaviour checks on live connections. Alerts "
+            "are warnings to review, not proof of malware, and nothing "
+            "is blocked."
+        )
+        description.setObjectName("muted")
+        description.setWordWrap(True)
+
+        layout.addWidget(heading)
+        layout.addWidget(description)
+
+        # SUMMARY CARDS
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+
+        self.threat_active_card = StatusCard(
+            "ACTIVE ALERTS",
+            "0",
+            "Warnings that are happening now",
+            COLORS["safe_green"],
+        )
+
+        self.threat_medium_card = StatusCard(
+            "MEDIUM",
+            "0",
+            "Worth a closer look",
+            COLORS["warning"],
+        )
+
+        self.threat_low_card = StatusCard(
+            "LOW",
+            "0",
+            "Often normal behaviour",
+            COLORS["electric_blue"],
+        )
+
+        grid.addWidget(self.threat_active_card, 0, 0)
+        grid.addWidget(self.threat_medium_card, 0, 1)
+        grid.addWidget(self.threat_low_card, 0, 2)
+
+        layout.addLayout(grid)
+
+        # ALERT TABLE + EXPLANATION
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(15, 15, 15, 15)
+        panel_layout.setSpacing(10)
+
+        self.threat_count_label = QLabel(
+            "No alerts. Checks run every 2 seconds."
+        )
+        self.threat_count_label.setObjectName("muted")
+
+        self.threat_table = QTableWidget(0, 7)
+
+        self.threat_table.setHorizontalHeaderLabels([
+            "First Seen",
+            "Severity",
+            "Check",
+            "Application",
+            "PID",
+            "Details",
+            "Status",
+        ])
+
+        self.threat_table.setMinimumHeight(150)
+        self.threat_table.setAlternatingRowColors(True)
+        self.threat_table.setTextElideMode(
+            Qt.TextElideMode.ElideRight
+        )
+        self.threat_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.threat_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.threat_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.threat_table.verticalHeader().setVisible(False)
+
+        header = self.threat_table.horizontalHeader()
+        header.setSectionResizeMode(
+            QHeaderView.ResizeMode.Interactive
+        )
+        header.setStretchLastSection(True)
+
+        for column, width in enumerate(
+            [150, 75, 185, 140, 60, 300]
+        ):
+            self.threat_table.setColumnWidth(column, width)
+
+        self.threat_table.itemSelectionChanged.connect(
+            self.on_threat_selection_changed
+        )
+
+        self.threat_explanation = QLabel()
+        self.threat_explanation.setObjectName("muted")
+        self.threat_explanation.setWordWrap(True)
+        self.threat_explanation.setAlignment(
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
+        )
+        self.threat_explanation.setMinimumHeight(110)
+        self.threat_explanation.setText(self.default_threat_text())
+
+        panel_layout.addWidget(self.threat_count_label)
+        panel_layout.addWidget(self.threat_table, 1)
+        panel_layout.addWidget(self.threat_explanation)
+
+        layout.addWidget(panel, 1)
+
+        return page
+
+    def default_threat_text(self):
+        """Text shown when no alert is selected: how detection works."""
+
+        lines = ["Checks performed every 2 seconds (TCP connections):"]
+
+        for check in CHECKS.values():
+            lines.append(
+                f"  •  {check['title']} ({check['severity']}): "
+                f"{check['rule']}"
+            )
+
+        lines.append(
+            "Select an alert above to see why it was flagged. "
+            "Alerts are warnings, not proof of malware."
+        )
+
+        return "\n".join(lines)
+
+    def run_threat_checks(self, connections):
+        """Run the behaviour checks on the latest connection scan."""
+
+        try:
+            new_alerts, changed = self.threat_detector.analyze(
+                connections
+            )
+
+            for alert in new_alerts:
+                self.add_log(
+                    "WARNING" if alert["severity"] == "Medium" else "INFO",
+                    "Threat Detection",
+                    f"{alert['title']}: {alert['process']} "
+                    f"(PID {alert['pid']}) - {alert['details']}",
+                )
+
+            active = self.threat_detector.active_alerts()
+
+            # Dashboard card
+            self.threat_card.update_value(str(len(active)))
+            self.threat_card.update_color(
+                COLORS["warning"] if active else COLORS["safe_green"]
+            )
+            self.threat_card.update_description(
+                f"{len(active)} behaviour warning(s) to review"
+                if active
+                else "No warnings. Behaviour checks active"
+            )
+
+            if changed:
+                self.refresh_threat_table()
+
+        except Exception as error:
+
+            print("Threat detection error:", error)
+
+    def refresh_threat_table(self):
+        """Redraw the alert table, keeping the selected alert."""
+
+        try:
+            alerts = self.threat_detector.sorted_alerts()
+            active = [a for a in alerts if a["active"]]
+
+            medium = sum(1 for a in active if a["severity"] == "Medium")
+            low = sum(1 for a in active if a["severity"] == "Low")
+
+            self.threat_active_card.update_value(str(len(active)))
+            self.threat_active_card.update_color(
+                COLORS["warning"] if active else COLORS["safe_green"]
+            )
+            self.threat_medium_card.update_value(str(medium))
+            self.threat_low_card.update_value(str(low))
+
+            self.threat_table.blockSignals(True)
+            self.threat_table.setUpdatesEnabled(False)
+
+            try:
+                self.threat_table.setRowCount(len(alerts))
+
+                selected_row = None
+
+                for row, alert in enumerate(alerts):
+
+                    values = [
+                        alert["first_seen"],
+                        alert["severity"],
+                        alert["title"],
+                        alert["process"],
+                        str(alert["pid"]),
+                        alert["details"],
+                        "Active" if alert["active"] else "Cleared",
+                    ]
+
+                    for column, value in enumerate(values):
+
+                        item = QTableWidgetItem(str(value))
+
+                        if column == 0:
+                            item.setData(
+                                Qt.ItemDataRole.UserRole, alert["id"]
+                            )
+
+                        if column == 5:
+                            item.setToolTip(str(value))
+
+                        if not alert["active"]:
+                            item.setForeground(QColor(COLORS["muted"]))
+                        elif column == 1 and alert["severity"] == "Medium":
+                            item.setForeground(QColor(COLORS["warning"]))
+
+                        self.threat_table.setItem(row, column, item)
+
+                    if alert["id"] == self.selected_alert_id:
+                        selected_row = row
+
+                if selected_row is not None:
+                    self.threat_table.selectRow(selected_row)
+
+            finally:
+                self.threat_table.setUpdatesEnabled(True)
+                self.threat_table.blockSignals(False)
+
+            if alerts:
+                self.threat_count_label.setText(
+                    f"{len(active)} active and "
+                    f"{len(alerts) - len(active)} cleared alert(s) "
+                    f"this session"
+                )
+            else:
+                self.threat_count_label.setText(
+                    "No alerts. Checks run every 2 seconds."
+                )
+
+            self.show_selected_alert()
+
+        except Exception as error:
+
+            print("Threat table error:", error)
+
+    def on_threat_selection_changed(self):
+
+        items = self.threat_table.selectedItems()
+
+        if items:
+            first = self.threat_table.item(items[0].row(), 0)
+            self.selected_alert_id = first.data(
+                Qt.ItemDataRole.UserRole
+            )
+        else:
+            self.selected_alert_id = None
+
+        self.show_selected_alert()
+
+    def show_selected_alert(self):
+        """Explain the selected alert in plain English."""
+
+        selected = None
+
+        for alert in self.threat_detector.alerts.values():
+            if alert["id"] == self.selected_alert_id:
+                selected = alert
+                break
+
+        if selected is None:
+            self.threat_explanation.setText(self.default_threat_text())
+            return
+
+        check = CHECKS[selected["check_id"]]
+
+        self.threat_explanation.setText(
+            f"{selected['title']}  ({selected['severity']})\n"
+            f"What was seen: {selected['process']} "
+            f"(PID {selected['pid']}) - {selected['details']}\n"
+            f"Why it was flagged: {check['what']}\n"
+            f"Often normal when: {check['normal']}\n"
+            f"This is a behaviour warning, not proof of malware. "
+            f"KOUSER FIREWALL has not blocked anything."
+        )
+
+    # =================================================
     # PAGE NAVIGATION
     # =================================================
 
@@ -1525,6 +2233,12 @@ class KouserFirewall(QMainWindow):
             button.style().unpolish(button)
             button.style().polish(button)
 
+        if self.pages[index] == "Firewall Rules":
+            self.load_rules_async()
+
+        if self.pages[index] == "Threat Detection":
+            self.refresh_threat_table()
+
         if self.pages[index] == "Activity Logs":
             self.refresh_log_table()
 
@@ -1537,6 +2251,10 @@ class KouserFirewall(QMainWindow):
         self.network_timer.stop()
         self.connection_timer.stop()
         self.firewall_timer.stop()
+        self.rules_filter_timer.stop()
+
+        if self.rules_thread is not None and self.rules_thread.isRunning():
+            self.rules_thread.wait(3000)
 
         self.logger.log("INFO", "System", "KOUSER FIREWALL stopped")
         self.logger.close()
