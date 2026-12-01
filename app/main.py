@@ -1,4 +1,3 @@
-
 import sys
 
 from PySide6.QtWidgets import (
@@ -12,10 +11,15 @@ from PySide6.QtWidgets import (
     QFrame,
     QStackedWidget,
     QGridLayout,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
+    QAbstractItemView,
 )
 
 from PySide6.QtCore import Qt, QTimer
 
+from app.monitoring.connection_monitor import ConnectionMonitor
 from app.monitoring.network_monitor import (
     NetworkMonitor,
     format_speed,
@@ -101,6 +105,17 @@ class KouserFirewall(QMainWindow):
         self.pages = [
             "Dashboard",
             "Network Monitor",
+            "Connections",
+            "Firewall Rules",
+            "Threat Detection",
+            "Activity Logs",
+            "Settings",
+        ]
+
+        self.page_titles = [
+            "Security Dashboard",
+            "Network Monitor",
+            "Application Connections",
             "Firewall Rules",
             "Threat Detection",
             "Activity Logs",
@@ -109,21 +124,30 @@ class KouserFirewall(QMainWindow):
 
         self.nav_buttons = []
 
-        # Initialize network monitoring
+        # Initialize monitoring systems
         self.network_monitor = NetworkMonitor()
+        self.connection_monitor = ConnectionMonitor()
 
         self.apply_theme()
         self.create_interface()
 
-        # Refresh network statistics every second
+        # Network statistics refresh every second
         self.network_timer = QTimer(self)
         self.network_timer.timeout.connect(
             self.update_network_stats
         )
         self.network_timer.start(1000)
 
-        # Show initial statistics
+        # Active connections refresh every two seconds
+        self.connection_timer = QTimer(self)
+        self.connection_timer.timeout.connect(
+            self.update_connections
+        )
+        self.connection_timer.start(2000)
+
+        # Initial data update
         self.update_network_stats()
+        self.update_connections()
 
     # =================================================
     # GLOBAL THEME
@@ -210,9 +234,27 @@ class KouserFirewall(QMainWindow):
             QPushButton#navActive {{
                 background-color: {COLORS["primary_blue"]};
                 color: {COLORS["white"]};
+                border: none;
                 border-radius: 7px;
                 padding: 13px;
                 text-align: left;
+                font-weight: bold;
+            }}
+
+            QTableWidget {{
+                background-color: {COLORS["card_alt"]};
+                alternate-background-color: {COLORS["card"]};
+                color: {COLORS["white"]};
+                border: 1px solid {COLORS["border"]};
+                gridline-color: {COLORS["border"]};
+                selection-background-color: {COLORS["primary_blue"]};
+            }}
+
+            QHeaderView::section {{
+                background-color: {COLORS["sidebar"]};
+                color: {COLORS["electric_blue"]};
+                padding: 8px;
+                border: 1px solid {COLORS["border"]};
                 font-weight: bold;
             }}
 
@@ -266,6 +308,7 @@ class KouserFirewall(QMainWindow):
 
             button = QPushButton("   " + name)
             button.setObjectName("navButton")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
 
             button.clicked.connect(
                 lambda checked=False, i=index:
@@ -316,8 +359,9 @@ class KouserFirewall(QMainWindow):
 
         self.stack.addWidget(self.create_dashboard())
         self.stack.addWidget(self.create_network_page())
+        self.stack.addWidget(self.create_connections_page())
 
-        for name in self.pages[2:]:
+        for name in self.pages[3:]:
             self.stack.addWidget(
                 self.create_placeholder_page(name)
             )
@@ -503,6 +547,8 @@ class KouserFirewall(QMainWindow):
         layout.addWidget(heading)
         layout.addWidget(description)
 
+        # NETWORK STATISTICS CARDS
+
         grid = QGridLayout()
         grid.setSpacing(12)
 
@@ -540,6 +586,8 @@ class KouserFirewall(QMainWindow):
         grid.addWidget(self.monitor_sent, 1, 1)
 
         layout.addLayout(grid)
+
+        # PACKET STATISTICS
 
         packet_panel = QFrame()
         packet_panel.setObjectName("panel")
@@ -584,15 +632,175 @@ class KouserFirewall(QMainWindow):
 
         layout.addWidget(packet_panel)
 
+        # MONITORING NOTICE
+
         note = QLabel(
             "Monitoring only: KOUSER FIREWALL is currently "
-            "reading network statistics. No connections "
-            "are being blocked."
+            "reading network statistics and active connections. "
+            "No connections are being blocked or modified."
         )
+
         note.setObjectName("muted")
         note.setWordWrap(True)
 
         layout.addWidget(note)
+        layout.addStretch()
+
+        return page
+
+    # =================================================
+    # CONNECTIONS PAGE
+    # =================================================
+
+    def create_connections_page(self):
+
+        page = QWidget()
+
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(15)
+
+        heading = QLabel("LIVE APPLICATION CONNECTIONS")
+        heading.setStyleSheet(
+            f"color: {COLORS['electric_blue']};"
+            "font-size: 20px;"
+            "font-weight: bold;"
+        )
+
+        description = QLabel(
+            "Monitor active TCP and UDP connections detected by Windows."
+        )
+        description.setObjectName("muted")
+
+        layout.addWidget(heading)
+        layout.addWidget(description)
+
+        # CONNECTION SUMMARY CARDS
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+
+        self.total_connections_card = StatusCard(
+            "TOTAL CONNECTIONS",
+            "0",
+            "All detected network connections",
+            COLORS["electric_blue"],
+        )
+
+        self.established_card = StatusCard(
+            "ESTABLISHED",
+            "0",
+            "Established connections",
+            COLORS["safe_green"],
+        )
+
+        self.listening_card = StatusCard(
+            "LISTENING",
+            "0",
+            "Applications waiting for connections",
+            COLORS["warning"],
+        )
+
+        grid.addWidget(self.total_connections_card, 0, 0)
+        grid.addWidget(self.established_card, 0, 1)
+        grid.addWidget(self.listening_card, 0, 2)
+
+        layout.addLayout(grid)
+
+        # CONNECTION TABLE
+
+        connection_panel = QFrame()
+        connection_panel.setObjectName("panel")
+
+        connection_layout = QVBoxLayout(connection_panel)
+        connection_layout.setContentsMargins(15, 15, 15, 15)
+        connection_layout.setSpacing(10)
+
+        self.connection_count_label = QLabel(
+            "Active connections detected: Reading..."
+        )
+        self.connection_count_label.setObjectName("muted")
+
+        self.connection_table = QTableWidget(0, 6)
+
+        self.connection_table.setHorizontalHeaderLabels([
+            "Application",
+            "PID",
+            "Protocol",
+            "Local Address",
+            "Remote Address",
+            "Status",
+        ])
+
+        self.connection_table.setMinimumHeight(300)
+        self.connection_table.setAlternatingRowColors(True)
+
+        self.connection_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+
+        self.connection_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+
+        self.connection_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+
+        self.connection_table.verticalHeader().setVisible(False)
+
+        header = self.connection_table.horizontalHeader()
+
+        header.setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+
+        header.setStretchLastSection(True)
+
+        connection_layout.addWidget(self.connection_count_label)
+        connection_layout.addWidget(self.connection_table)
+
+        # Table gets all spare vertical space
+        layout.addWidget(connection_panel, 1)
+
+        return page
+
+    # =================================================
+    # PLACEHOLDER PAGES
+    # =================================================
+
+    def create_placeholder_page(self, name):
+
+        page = QWidget()
+
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(15)
+
+        heading = QLabel(name.upper())
+        heading.setStyleSheet(
+            f"color: {COLORS['electric_blue']};"
+            "font-size: 20px;"
+            "font-weight: bold;"
+        )
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(20, 18, 20, 18)
+
+        message = QLabel(
+            f"{name} will be developed in a future stage.\n"
+            "This section is not implemented yet."
+        )
+        message.setObjectName("muted")
+        message.setWordWrap(True)
+
+        panel_layout.addWidget(message)
+
+        layout.addWidget(heading)
+        layout.addWidget(panel)
         layout.addStretch()
 
         return page
@@ -695,61 +903,133 @@ class KouserFirewall(QMainWindow):
             self.upload_card.update_value("Unavailable")
 
     # =================================================
-    # PLACEHOLDER MODULE PAGES
+    # UPDATE LIVE APPLICATION CONNECTIONS
     # =================================================
 
-    def create_placeholder_page(self, name):
+    @staticmethod
+    def format_address(ip, port):
+        """Return 'ip:port' (or '[ipv6]:port'); '-' if no address."""
 
-        page = QWidget()
+        if not ip:
+            return "-"
 
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
+        ip = str(ip)
+        port = str(port) if port not in (None, "") else "-"
 
-        heading = QLabel(name)
-        heading.setObjectName("pageTitle")
+        if ":" in ip:
+            return f"[{ip}]:{port}"
 
-        description = QLabel(
-            "This module is under development.\n"
-            "Features will be implemented and tested "
-            "in upcoming development stages."
-        )
+        return f"{ip}:{port}"
 
-        description.setObjectName("muted")
+    def update_connections(self):
 
-        layout.addWidget(heading)
-        layout.addWidget(description)
-        layout.addStretch()
+        try:
+            connections = self.connection_monitor.get_connections()
 
-        return page
+            # COUNT CONNECTION STATUSES
+
+            total_count = len(connections)
+
+            established_count = sum(
+                1 for item in connections
+                if str(item.get("status", "")).upper() == "ESTABLISHED"
+            )
+
+            listening_count = sum(
+                1 for item in connections
+                if str(item.get("status", "")).upper() == "LISTEN"
+            )
+
+            # UPDATE SUMMARY CARDS
+
+            self.total_connections_card.update_value(
+                str(total_count)
+            )
+
+            self.established_card.update_value(
+                str(established_count)
+            )
+
+            self.listening_card.update_value(
+                str(listening_count)
+            )
+
+            # UPDATE CONNECTION TABLE
+            # (updates paused while filling, to keep the UI smooth)
+
+            self.connection_table.setUpdatesEnabled(False)
+
+            try:
+                self.connection_table.setRowCount(total_count)
+
+                for row, item in enumerate(connections):
+
+                    values = [
+                        item.get("process_name", "Unknown"),
+                        str(item.get("pid", "N/A")),
+                        item.get("protocol", "-"),
+                        self.format_address(
+                            item.get("local_ip"),
+                            item.get("local_port"),
+                        ),
+                        self.format_address(
+                            item.get("remote_ip"),
+                            item.get("remote_port"),
+                        ),
+                        item.get("status", "-"),
+                    ]
+
+                    for column, value in enumerate(values):
+                        self.connection_table.setItem(
+                            row,
+                            column,
+                            QTableWidgetItem(str(value)),
+                        )
+            finally:
+                self.connection_table.setUpdatesEnabled(True)
+
+            # UPDATE CONNECTION COUNT
+
+            self.connection_count_label.setText(
+                f"Total connections detected: {total_count}"
+            )
+
+        except Exception as error:
+
+            print("Connection monitoring error:", error)
+
+            self.connection_count_label.setText(
+                "Unable to retrieve active connections."
+            )
 
     # =================================================
-    # NAVIGATION
+    # PAGE NAVIGATION
     # =================================================
 
     def change_page(self, index):
 
         self.stack.setCurrentIndex(index)
-
-        self.page_title.setText(self.pages[index])
+        self.page_title.setText(self.page_titles[index])
 
         for i, button in enumerate(self.nav_buttons):
 
-            if i == index:
-                button.setObjectName("navActive")
-            else:
-                button.setObjectName("navButton")
+            button.setObjectName(
+                "navActive" if i == index else "navButton"
+            )
 
+            # Re-apply the stylesheet so the new objectName takes effect
             button.style().unpolish(button)
             button.style().polish(button)
-            button.update()
 
     # =================================================
-    # CLOSE EVENT
+    # CLEAN SHUTDOWN
     # =================================================
 
     def closeEvent(self, event):
 
         self.network_timer.stop()
+        self.connection_timer.stop()
+
         event.accept()
 
 
@@ -760,8 +1040,6 @@ class KouserFirewall(QMainWindow):
 def main():
 
     app = QApplication(sys.argv)
-
-    app.setApplicationName("KOUSER FIREWALL")
 
     window = KouserFirewall()
     window.show()
