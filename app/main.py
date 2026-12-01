@@ -15,10 +15,16 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QHeaderView,
     QAbstractItemView,
+    QLineEdit,
+    QComboBox,
 )
 
 from PySide6.QtCore import Qt, QTimer
 
+from app.firewall.firewall_status import (
+    get_firewall_status,
+    summarize_firewall_status,
+)
 from app.monitoring.connection_monitor import ConnectionMonitor
 from app.monitoring.network_monitor import (
     NetworkMonitor,
@@ -85,6 +91,9 @@ class StatusCard(QFrame):
     def update_description(self, description):
         self.description_label.setText(description)
 
+    def update_color(self, color):
+        self.value_label.setStyleSheet(f"color: {color};")
+
 
 # =====================================================
 # MAIN APPLICATION
@@ -123,6 +132,7 @@ class KouserFirewall(QMainWindow):
         ]
 
         self.nav_buttons = []
+        self.latest_connections = []
 
         # Initialize monitoring systems
         self.network_monitor = NetworkMonitor()
@@ -145,9 +155,17 @@ class KouserFirewall(QMainWindow):
         )
         self.connection_timer.start(2000)
 
+        # Windows Firewall status refreshes every five seconds
+        self.firewall_timer = QTimer(self)
+        self.firewall_timer.timeout.connect(
+            self.update_firewall_status
+        )
+        self.firewall_timer.start(5000)
+
         # Initial data update
         self.update_network_stats()
         self.update_connections()
+        self.update_firewall_status()
 
     # =================================================
     # GLOBAL THEME
@@ -248,6 +266,25 @@ class KouserFirewall(QMainWindow):
                 border: 1px solid {COLORS["border"]};
                 gridline-color: {COLORS["border"]};
                 selection-background-color: {COLORS["primary_blue"]};
+            }}
+
+            QLineEdit, QComboBox {{
+                background-color: {COLORS["card_alt"]};
+                color: {COLORS["white"]};
+                border: 1px solid {COLORS["border"]};
+                border-radius: 7px;
+                padding: 7px 10px;
+            }}
+
+            QLineEdit:focus, QComboBox:focus {{
+                border: 1px solid {COLORS["electric_blue"]};
+            }}
+
+            QComboBox QAbstractItemView {{
+                background-color: {COLORS["card_alt"]};
+                color: {COLORS["white"]};
+                selection-background-color: {COLORS["primary_blue"]};
+                border: 1px solid {COLORS["border"]};
             }}
 
             QHeaderView::section {{
@@ -504,7 +541,7 @@ class KouserFirewall(QMainWindow):
             "Application initialized successfully.",
             "Python environment: Ready.",
             "Network monitoring: Active.",
-            "Firewall integration: Pending.",
+            "Windows Firewall status: Read-only monitoring.",
             "Threat detection: Not implemented yet.",
         ]
 
@@ -716,6 +753,47 @@ class KouserFirewall(QMainWindow):
         connection_layout.setContentsMargins(15, 15, 15, 15)
         connection_layout.setSpacing(10)
 
+        # FILTER BAR
+
+        filter_layout = QHBoxLayout()
+        filter_layout.setSpacing(10)
+
+        self.search_box = QLineEdit()
+        self.search_box.setPlaceholderText(
+            "Search application, PID, IP address or port..."
+        )
+        self.search_box.setClearButtonEnabled(True)
+
+        self.status_filter = QComboBox()
+        self.status_filter.addItems([
+            "All Statuses",
+            "Established",
+            "Listening",
+            "Other",
+        ])
+
+        self.protocol_filter = QComboBox()
+        self.protocol_filter.addItems([
+            "All Protocols",
+            "TCP",
+            "UDP",
+        ])
+
+        filter_layout.addWidget(self.search_box, 1)
+        filter_layout.addWidget(self.status_filter)
+        filter_layout.addWidget(self.protocol_filter)
+
+        # Re-filter instantly when the person changes any filter
+        self.search_box.textChanged.connect(
+            self.refresh_connection_table
+        )
+        self.status_filter.currentIndexChanged.connect(
+            self.refresh_connection_table
+        )
+        self.protocol_filter.currentIndexChanged.connect(
+            self.refresh_connection_table
+        )
+
         self.connection_count_label = QLabel(
             "Active connections detected: Reading..."
         )
@@ -757,6 +835,7 @@ class KouserFirewall(QMainWindow):
 
         header.setStretchLastSection(True)
 
+        connection_layout.addLayout(filter_layout)
         connection_layout.addWidget(self.connection_count_label)
         connection_layout.addWidget(self.connection_table)
 
@@ -922,11 +1001,11 @@ class KouserFirewall(QMainWindow):
         return f"{ip}:{port}"
 
     def update_connections(self):
+        """Fetch fresh connections, update the cards, redraw the table."""
 
         try:
             connections = self.connection_monitor.get_connections()
-
-            # COUNT CONNECTION STATUSES
+            self.latest_connections = connections
 
             total_count = len(connections)
 
@@ -940,29 +1019,88 @@ class KouserFirewall(QMainWindow):
                 if str(item.get("status", "")).upper() == "LISTEN"
             )
 
-            # UPDATE SUMMARY CARDS
-
             self.total_connections_card.update_value(
                 str(total_count)
             )
-
             self.established_card.update_value(
                 str(established_count)
             )
-
             self.listening_card.update_value(
                 str(listening_count)
             )
 
-            # UPDATE CONNECTION TABLE
-            # (updates paused while filling, to keep the UI smooth)
+            self.refresh_connection_table()
+
+        except Exception as error:
+
+            print("Connection monitoring error:", error)
+
+            self.connection_count_label.setText(
+                "Unable to retrieve active connections."
+            )
+
+    def get_filtered_connections(self):
+        """Return the latest connections that match the filter bar."""
+
+        search = self.search_box.text().strip().lower()
+        status_choice = self.status_filter.currentText()
+        protocol_choice = self.protocol_filter.currentText()
+
+        results = []
+
+        for item in self.latest_connections:
+
+            status = str(item.get("status", "")).upper()
+            protocol = str(item.get("protocol", "")).upper()
+
+            if status_choice == "Established" and status != "ESTABLISHED":
+                continue
+
+            if status_choice == "Listening" and status != "LISTEN":
+                continue
+
+            if status_choice == "Other" and status in (
+                "ESTABLISHED", "LISTEN"
+            ):
+                continue
+
+            if protocol_choice != "All Protocols" and protocol != protocol_choice:
+                continue
+
+            if search:
+                searchable = " ".join([
+                    str(item.get("process_name", "")),
+                    str(item.get("pid", "")),
+                    self.format_address(
+                        item.get("local_ip"), item.get("local_port")
+                    ),
+                    self.format_address(
+                        item.get("remote_ip"), item.get("remote_port")
+                    ),
+                ]).lower()
+
+                if search not in searchable:
+                    continue
+
+            results.append(item)
+
+        return results
+
+    def refresh_connection_table(self, *args):
+        """Redraw the table using the current filters.
+
+        Accepts *args so it can be connected directly to Qt signals.
+        """
+
+        try:
+            shown = self.get_filtered_connections()
 
             self.connection_table.setUpdatesEnabled(False)
 
             try:
-                self.connection_table.setRowCount(total_count)
+                self.connection_table.setRowCount(len(shown))
 
-                for row, item in enumerate(connections):
+                for row, item in enumerate(shown):
 
                     values = [
                         item.get("process_name", "Unknown"),
@@ -988,18 +1126,52 @@ class KouserFirewall(QMainWindow):
             finally:
                 self.connection_table.setUpdatesEnabled(True)
 
-            # UPDATE CONNECTION COUNT
-
             self.connection_count_label.setText(
-                f"Total connections detected: {total_count}"
+                f"Showing {len(shown)} of "
+                f"{len(self.latest_connections)} connections"
             )
 
         except Exception as error:
 
-            print("Connection monitoring error:", error)
+            print("Connection table error:", error)
 
             self.connection_count_label.setText(
-                "Unable to retrieve active connections."
+                "Unable to display connections."
+            )
+
+    # =================================================
+    # WINDOWS FIREWALL STATUS (READ-ONLY)
+    # =================================================
+
+    def update_firewall_status(self):
+        """Show whether Windows Defender Firewall is on. Changes nothing."""
+
+        level_colors = {
+            "ok": COLORS["safe_green"],
+            "warning": COLORS["warning"],
+            "danger": COLORS["danger"],
+        }
+
+        try:
+            status = get_firewall_status()
+            headline, description, level = summarize_firewall_status(status)
+
+            self.firewall_card.update_value(headline)
+            self.firewall_card.update_color(
+                level_colors.get(level, COLORS["warning"])
+            )
+            self.firewall_card.update_description(
+                description + " (read-only)"
+            )
+
+        except Exception as error:
+
+            print("Firewall status error:", error)
+
+            self.firewall_card.update_value("Unknown")
+            self.firewall_card.update_color(COLORS["warning"])
+            self.firewall_card.update_description(
+                "Could not read Windows Firewall status"
             )
 
     # =================================================
@@ -1029,6 +1201,7 @@ class KouserFirewall(QMainWindow):
 
         self.network_timer.stop()
         self.connection_timer.stop()
+        self.firewall_timer.stop()
 
         event.accept()
 
